@@ -1,0 +1,859 @@
+---
+title: Building a Local Embedder in SwiftUI
+description: Build a macOS app in SwiftUI that embeds text with a local Ollama model, stores the vectors with SwiftData, and searches them by meaning using cosine similarity.
+pubDate: 2026-12-28
+banner: './banners/building-a-local-embedder-in-swiftui.png'
+categories: ['Swift', 'SwiftUI', 'Embeddings', 'Ollama']
+---
+
+Recently, I've been playing around with local LLMs and embedding models, while also learning Swift and SwiftUI. In this guide, I'll walk you through building a simple embedding desktop app. The app has two main functionalities:
+
+- Text embedding, where you enter a piece of text that gets embedded and stored locally on your laptop
+- A semantic search, where you can enter a phrase and get all stored text ordered by similarity to the query
+
+![The finished embedding app showing semantic search results for the query "cooking"](./images/embedding-app-search-results-final.png)
+
+I see this little project as a first step towards building a fully local RAG system for your own knowledge base. If that sounds interesting, keep reading.
+
+## Prerequisites
+
+Before we start, make sure you have:
+
+- **A Mac running macOS 14 (Sonoma) or later.** SwiftData requires it. An Apple Silicon Mac (M1 or newer) is recommended.
+- **Xcode** (I’m using version 26.6). A free Apple ID is enough; no paid developer account needed.
+- **Ollama**, installed from [ollama.com](https://ollama.com). To check it’s running, open Terminal and run `curl http://localhost:11434`. You should see “Ollama is running” (if not, run `ollama serve`).
+- **About 5 GB of free disk space and 16 GB of RAM** for the `qwen3-embedding:8b` model. On an 8 GB Mac, use the smaller `qwen3-embedding:0.6b` instead. If you do, replace the `8b` tag everywhere it appears, including `model` in `OllamaClient`. Everything in this guide still works, but your similarity scores will differ from mine.
+- **Basic programming knowledge.** You don’t need to know SwiftUI, SwiftData, or anything about machine learning. We’ll cover those as we go.
+
+No API keys, accounts, or internet connection are needed once the model is downloaded. Everything runs on your machine.
+
+## Setting Up a New Project
+
+First, we open up Xcode and create a new macOS app.
+
+![Creating a new macOS app project in Xcode](./images/xcode-new-macos-app-project.png)
+
+We select SwiftUI for the interface. Although we'll be using SwiftData for storage, we can select `None` to avoid unnecessary boilerplate.
+
+![Selecting SwiftUI as the interface and None for storage in Xcode](./images/xcode-swiftui-interface-no-storage.png)
+
+We'll keep the UI minimal:
+
+![Sketch of the app window with a sidebar containing Create Embedding and Search links](./images/app-sidebar-layout-sketch.png)
+
+We use the `NavigationSplitView` to create a sidebar with two links - one for an embedding view and one for a search view.
+
+Let's open up Xcode and update the `ContentView.swift` file:
+
+```swift
+import SwiftUI
+
+struct ContentView: View {
+    var body: some View {
+        NavigationSplitView {
+            List {
+                NavigationLink("Create Embedding", destination: Text("Embedding"))
+                NavigationLink("Search", destination: Text("Searching"))
+            }
+            .navigationTitle("Sidebar")
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
+        } detail: {
+            ContentUnavailableView(
+                "Let's start embedding",
+                systemImage: "doc"
+            )
+        }
+    }
+}
+
+#Preview {
+    ContentView()
+}
+```
+
+A SwiftUI view is a struct that conforms to the `View` protocol (a protocol is Swift's version of an interface). Its `body` property describes what appears on screen, and `some View` means "some specific type of view, which the compiler works out". Calls like `.navigationTitle(...)` are **modifiers**, and each one adjusts the view it's attached to.
+
+When you run the app, you should see a window like this:
+
+![The app running with a sidebar and a "Let's start embedding" placeholder](./images/navigation-split-view-empty-state.png)
+
+When you click one of the options in the sidebar, you should see a simple text label. We'll create dedicated views for embedding and searching in a moment, but first, what even is "embedding"?.
+
+## Embedding
+
+**Text embeddings** are vectors that represent the semantic meaning of text. Words or sentences with similar meanings live close to each other in the multi-dimensional vector space.
+
+Imagine we have three words: _cat_, _kitten_, and _elephant_. We want to represent these words using two numbers:
+
+- Fluffiness
+- Size
+
+We might represent these words like this:
+
+- Cat: `[8, 3]`
+- Kitten: `[8, 1]`
+- Elephant: `[2, 9]`
+
+These number lists are our **embeddings**. We can imagine the words on a plot, where the embeddings are the coordinates of each word.
+
+![Plot of the words cat, kitten and elephant by fluffiness and size](./images/cat-kitten-elephant-embeddings-plot.png)
+
+But why are embeddings useful? Computers don't understand text like we do, and to do anything useful, we need to turn text into numbers so we can perform mathematical operations on it.
+
+For our app, we might want to ask something like "Find me an animal similar to a cat". The computer converts our request into a numerical representation (an embedding) and compares it with the representations of different animals we have stored. It can then find the closest match according to its similarity measure.
+
+We'll talk about measuring similarity later on. An intuitive approach is to compare the straight-line distances between the query and every embedding. For example, to measure the similarity between the words "cat" and "elephant":
+
+![Straight-line Euclidean distance between the cat and elephant vectors](./images/euclidean-distance-cat-elephant.png)
+
+This straight-line distance is called the **Euclidean distance**. However, as we'll see, there's a better way to measure vector similarity (spoiler: by looking at the angles between the vectors).
+
+It's also important to note that, although we clearly labeled each axis in our example (fluffiness and size), in real embeddings these features are learned by neural networks and are difficult to describe in words. Real-world embeddings are also much larger, containing hundreds to thousands of dimensions.
+
+Today we have advanced embedding models capable of turning not only raw text but also images, videos, and music into vectors. For our purposes, though, let's stick with raw text.
+
+Now that we know what embeddings are, how do we turn a piece of text into an embedding?
+
+### Ollama
+
+We could use embedding models from the big AI providers such as [OpenAI](https://developers.openai.com/api/docs/guides/embeddings), [Voyage AI](https://www.voyageai.com), or [Cohere](https://docs.cohere.com/docs/cohere-embed), but because we want to run everything locally, we'll serve an embedding model with Ollama.
+
+[Ollama](https://ollama.com) is a free, open-source platform that lets you download and run LLMs as well as embedding models directly on your own computer. Ollama exposes an HTTP API, so you can use your downloaded models from your terminal, Python, JS, or another app without needing a cloud API key.
+
+You can browse all the available embedding models [here](https://ollama.com/search?c=embedding). The one I'm using is [`qwen3-embedding`](https://ollama.com/library/qwen3-embedding) (with 8 billion parameters). You can install it using the Ollama CLI:
+
+```sh
+ollama pull qwen3-embedding:8b
+```
+
+To check that the model is installed, run:
+
+```sh
+ollama list
+```
+
+![Terminal output of ollama list showing the installed embedding model](./images/ollama-list-installed-models.png)
+
+The Ollama HTTP API runs on `http://localhost:11434`. We can generate our first embedding with a quick API call:
+
+```sh
+curl http://localhost:11434/api/embed \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3-embedding:8b",
+    "input": "The sky is blue because of Rayleigh scattering."
+  }'
+```
+
+We get back:
+
+```json
+{
+  "model": "qwen3-embedding:8b",
+  "embeddings": [
+    [
+      0.021067837,
+      0.023631254,
+      ...
+    ]
+  ]
+}
+```
+
+The response will be quite long, because by default the model creates embeddings with 4,096 dimensions (meaning each vector has 4,096 numbers).
+
+### Adding an embedding view
+
+This view needs very little - just a text field and a button:
+
+![Sketch of the embedding view with a text field and an Embed button](./images/embedding-view-sketch.png)
+
+Let's create a new SwiftUI file called `EmbeddingView.swift`. It contains a text field and a button inside an `HStack`:
+
+```swift
+import SwiftUI
+
+struct EmbeddingView: View {
+    @State private var text: String = ""
+    var body: some View {
+        HStack(spacing: 16) {
+            TextField("Enter text to embed", text: $text)
+                .onSubmit {
+                    embed()
+                }
+            Button("Embed") {
+                embed()
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(16)
+    }
+
+    private func embed() {
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedText.isEmpty {
+            return
+        }
+        print("Embedding")
+    }
+}
+
+#Preview {
+    EmbeddingView()
+}
+```
+
+`@State` gives the view its own storage that survives redraws, and SwiftUI updates the view whenever that value changes. The `$` in `$text` passes the text field a two-way binding, so typing updates `text`, and changing `text` updates the field.
+
+We can replace our text placeholder in `ContentView.swift` with the newly created view:
+
+```swift
+NavigationLink("Create Embedding", destination: EmbeddingView())
+```
+
+Next, we need an Ollama client to handle requests to Ollama. Let's create a new `OllamaClient.swift` file. In there, we first import `Foundation` (we'll need it for networking and handling JSON) and create two `struct` types representing our API requests and responses:
+
+```swift
+import Foundation
+
+struct EmbeddingRequest: Codable {
+    let model: String
+    let input: String
+}
+
+struct EmbeddingResponse: Codable {
+    let embeddings: [[Float]]
+}
+```
+
+`Codable` is a protocol that lets a type convert to and from formats like JSON automatically, as long as its property names match the JSON keys. That's what will make `JSONEncoder` and `JSONDecoder` work in a moment.
+
+You may have noticed that the actual response also contains a `model` property, but we omit it here for brevity.
+
+Because we're dealing with an API, we'll need some error handling (although we'll keep it very basic). Swift provides an `Error` protocol, which marks a type as throwable. It has no requirements, so any type that conforms to it can be used with `throw` and caught in a `catch` block. We'll use the `LocalizedError` protocol, which inherits from `Error` and adds optional properties for describing the error in human-readable terms.
+
+```swift
+struct OllamaError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+```
+
+`LocalizedError` feeds `errorDescription` into `localizedDescription`, so when we catch an error, we can read the `message` through `error.localizedDescription`.
+
+Finally, let's create `OllamaClient`. It's a struct that encapsulates the functionality for communicating with Ollama. It groups together:
+
+- **Configuration**: the _endpoint_ and _model_
+- **Behavior**: the `getEmbedding(for:)` method
+
+```swift
+struct OllamaClient {
+    let ollamaEmbeddingsEndpoint = URL(
+        string: "http://localhost:11434/api/embed"
+    )!
+    let model = "qwen3-embedding:8b"
+
+    func getEmbedding(for text: String) async throws -> [Float] {
+        var request = URLRequest(url: ollamaEmbeddingsEndpoint)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode(
+            EmbeddingRequest(model: model, input: text)
+        )
+
+        let (data, response) = try await URLSession.shared.data(
+            for: request
+        )
+
+        guard let httpResponse = response as? HTTPURLResponse,
+            (200...299).contains(httpResponse.statusCode)
+        else {
+            throw OllamaError(message: "Error while fetching embeddings")
+        }
+
+        guard
+            let vector = try JSONDecoder().decode(
+                EmbeddingResponse.self,
+                from: data
+            ).embeddings.first, !vector.isEmpty
+        else {
+            throw OllamaError(message: "Empty embeddings response")
+        }
+
+        return vector
+
+    }
+}
+```
+
+You can think of `OllamaClient` as a messenger between our Swift app and the Ollama embedding model running on your computer. The entire workflow goes like this:
+
+- `OllamaClient` takes text
+- Converts it into a JSON request
+- Sends it to Ollama
+- Checks the response
+- Decodes the embedding
+- Returns the vector or throws an error
+
+There's also some new Swift syntax in there:
+
+- `async` means the function can pause while it waits for something, such as a network response, without freezing the UI. `await` marks the places where it may pause.
+- `throws` means the function can fail with an error, and `try` marks the calls that can fail.
+- `let (data, response) = ...` unpacks the two values returned by `URLSession` into separate constants.
+- An **optional** is a value that might be `nil`, written as a type followed by `?` (like `errorDescription` above). `URL(string:)` returns one because not every string is a valid URL. The `!` force-unwraps it, which crashes if the value is `nil`, but that's safe here because we hardcoded a valid URL.
+- `guard ... else` checks a condition and exits early if it fails. `guard let` does the same for an optional: if the value is `nil`, the `else` block runs, and otherwise we get a constant holding the actual value.
+- `as?` tries to cast a value to another type and gives `nil` if it doesn't fit.
+
+As a side note, our request sends `"input"` as a single string, but `/api/embed` also accepts an array of strings and returns one embedding per input, in the same order:
+
+```json
+{
+  "model": "qwen3-embedding:8b",
+  "input": ["First chunk", "Second chunk", "Third chunk"]
+}
+```
+
+The response would be `"embeddings": [[...], [...], [...]]`. That's why the response type is `[[Float]]` (an array of arrays) even though we only use `.first`.
+
+We're ready to hook it up to `EmbeddingView.swift`. We already have an `embed()` placeholder, but we'll need to make it asynchronous (because `OllamaClient` deals with networking) and also use a `do-catch` block, because `OllamaClient().getEmbedding()` can throw an error.
+
+This is the updated `embed()` function:
+
+```swift
+private func embed() async {
+	defer {
+		text = ""
+	}
+	do {
+		let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+		if trimmedText.isEmpty {
+			return
+		}
+		let embedding = try await OllamaClient().getEmbedding(for: trimmedText)
+		print(embedding)
+	}
+	catch {
+		print(error.localizedDescription)
+	}
+}
+```
+
+We're using `defer` here to ensure that the text is cleared after the function returns (whether through an early return, a thrown error, or normal completion). As I said, we're not too concerned with error handling and UX here. In the real world, you would keep some state and display any error to the user (we're leaving this out to stay focused).
+
+Note that `OllamaClient()` is instantiated on every `embed()` call here. We could make it a `let` property of the view, but since it's a lightweight struct with no mutable state, that's fine in practice.
+
+One final tweak: because the function is `async`, we need to wrap its calls in a `Task` (inside the `.onSubmit` and button handlers), which creates and starts a new asynchronous task:
+
+```swift
+Task {
+	await embed()
+}
+```
+
+Before testing it out, there's one more thing to do. Click your project at the top of the navigator, select your app under **Targets**, and open the **Signing & Capabilities** tab. Then, under **App Sandbox**, check **Outgoing Connections (Client)**.
+
+![Enabling Outgoing Connections (Client) under App Sandbox in Xcode](./images/xcode-app-sandbox-outgoing-connections.png)
+
+This is because the macOS App Sandbox blocks all network traffic by default, which includes connections to your own machine. Ollama runs as a small server on your Mac, and your app talks to it over HTTP. The **Outgoing Connections** option lets your app open connections to other servers. **Incoming Connections** would let your app listen for connections from other programs - we don't need that, so leave it unchecked. Without this step, you would get the following error when running the app:
+
+```
+The operation couldn’t be completed. Operation not permitted
+```
+
+Now we're ready to hit the Run button and embed a piece of text.
+
+![The embedding view with a sentence typed into the text field](./images/embedding-view-text-entered.png)
+
+After a second or so, the text field should clear, and if you look in the console, you should see a bunch of numbers representing the embedded text.
+
+![Xcode console printing the embedding vector as a list of numbers](./images/xcode-console-embedding-output.png)
+
+At this point, the embedding is only printed and then discarded; it isn't stored anywhere yet. Let's fix that using `SwiftData`.
+
+## SwiftData
+
+`SwiftData` is Apple's framework for saving and managing data in your Swift app. It lets you store information on a device so that it remains available after the app closes or the device restarts. Its default on-disk store is typically SQLite.
+
+`SwiftData` uses Swift types to define the data you want to save. So first, we need to define a model. In our case, we want to store a chunk of text and its embedding. Let's create a new `Chunk.swift` file:
+
+```swift
+import SwiftData
+import Foundation
+
+@Model
+final class Chunk {
+    var id: UUID
+    var text: String
+    var embedding: [Float]
+
+    init(text: String, embedding: [Float]) {
+        self.id = UUID()
+        self.text = text
+        self.embedding = embedding
+    }
+}
+```
+
+First, we import `SwiftData`, which gives us the `@Model` macro. This macro tells `SwiftData` that `Chunk` is a persistent model. `SwiftData` models must be classes.
+
+We also import `Foundation`, which provides `UUID()` for generating a unique identifier for each of our chunks.
+
+When working with `SwiftData`, there are two important terms to know: `ModelContainer` and `ModelContext`. The container owns the database setup, and a context is your working session with it.
+
+`ModelContainer` is responsible for the overall persistence setup. It knows:
+
+- Which model types your app stores (in our case `Chunk`)
+- How the data is configured and persisted
+- How contexts connect to the underlying store
+
+The easiest way to create and supply a container to the SwiftUI view hierarchy is to use the `.modelContainer` modifier. In our "root" file, we'll add the following:
+
+```swift
+import SwiftData
+import SwiftUI
+
+@main
+struct EmbeddingGuideApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+        .modelContainer(for: Chunk.self)
+    }
+}
+```
+
+You generally configure the container near the app's entry point, rather than creating a new one every time a view appears. The `for:` parameter specifies which model types `SwiftData` should manage. `Chunk.self` refers to the `Chunk` type itself, rather than creating a `Chunk` instance.
+
+Suppose our app stores both `Chunk` and `Document` models. We could register both:
+
+```swift
+.modelContainer(for: [Chunk.self, Document.self])
+```
+
+The other important term is `ModelContext`. A context is where you perform most database operations. It keeps track of model objects and their changes.
+
+The `.modelContainer` modifier also places a context in the SwiftUI **environment**, which is shared data that every view beneath it can read. You typically get the context inside a view using:
+
+```swift
+@Environment(\.modelContext) private var modelContext
+```
+
+`@Environment` reads a value from the environment, and `\.modelContext` is a key path that says which value we want.
+
+Then you can insert an object:
+
+```swift
+let chunk = Chunk(
+    text: "The sky is blue.",
+    embedding: [0.1, 0.2, 0.3]
+)
+
+modelContext.insert(chunk)
+```
+
+Here are some common actions:
+
+| Operation | Example                              | Purpose                       |
+| --------- | ------------------------------------ | ----------------------------- |
+| Insert    | `modelContext.insert(chunk)`         | Add an object to be persisted |
+| Fetch     | `try modelContext.fetch(descriptor)` | Retrieve matching objects     |
+| Edit      | `chunk.text = "Updated text"`        | Change a tracked object       |
+| Delete    | `modelContext.delete(chunk)`         | Mark an object for deletion   |
+
+Let's get back to our app. We've already added a `ModelContainer`; now we need to access the `ModelContext` inside `EmbeddingView.swift`:
+
+```swift
+import SwiftUI
+import SwiftData
+
+struct EmbeddingView: View {
+    @Environment(\.modelContext) private var modelContext
+    @State private var text: String = ""
+    var body: some View {
+    // ...
+    }
+}
+```
+
+Don't forget to import `SwiftData` as well.
+
+Finally, inside our `embed()` function, instead of printing the embedding, we create a new `Chunk` object and insert it to be persisted:
+
+```swift
+private func embed() async {
+	defer {
+		text = ""
+	}
+	do {
+		let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+		if trimmedText.isEmpty {
+			return
+		}
+		let embedding = try await OllamaClient().getEmbedding(for: trimmedText)
+		let newChunk = Chunk(text: trimmedText, embedding: embedding)
+		modelContext.insert(newChunk)
+	}
+	catch {
+		print(error.localizedDescription)
+	}
+}
+```
+
+It's also important to note that a `ModelContext` created by the `.modelContainer` modifier has **autosave** enabled by default, so `SwiftData` saves pending changes automatically (at sensible moments, such as shortly after changes are made and when the app moves to the background or quits). If you ever need to force a write immediately, you can call `try modelContext.save()`.
+
+And that's it - whenever you run the app and embed a piece of text, the embedding and its text are stored on disk, and we can access them even after restarting the app.
+
+Here is the full code of `EmbeddingView.swift`:
+
+```swift
+import SwiftUI
+import SwiftData
+
+struct EmbeddingView: View {
+    @Environment(\.modelContext) private var modelContext
+    @State private var text: String = ""
+    var body: some View {
+        HStack(spacing: 16) {
+            TextField("Enter text to embed", text: $text)
+                .onSubmit {
+                    Task {
+                        await embed()
+                    }
+                }
+            Button("Embed") {
+                Task {
+                    await embed()
+                }
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(16)
+    }
+
+    private func embed() async {
+        defer {
+            text = ""
+        }
+        do {
+            let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedText.isEmpty {
+                return
+            }
+            let embedding = try await OllamaClient().getEmbedding(for: trimmedText)
+            let newChunk = Chunk(text: trimmedText, embedding: embedding)
+            modelContext.insert(newChunk)
+        }
+        catch {
+            print(error.localizedDescription)
+        }
+    }
+}
+
+#Preview {
+    EmbeddingView()
+}
+```
+
+But right now, we aren't displaying past embeddings anywhere, so the next step is to implement semantic search. Before building the actual view, let's discuss what semantic search actually is.
+
+## Semantic Search & Cosine Similarity
+
+Semantic search is a way of searching for information based on meaning, rather than just matching exact words.
+
+A common technique is **cosine similarity**, which measures the angle between two vectors to estimate how similar their directions are.
+
+![Diagram of the angle between two vectors used for cosine similarity](./images/cosine-similarity-angle-between-vectors.png)
+
+The formula is:
+
+$$
+	\text{Cosine Similarity(A,B)}=\frac{A\cdot B}{||A||\ ||B||}
+$$
+
+Here, `A·B` is the **dot product**: multiply the matching numbers of the two vectors and add the results. `||A||` is the vector's **magnitude** (its length): the square root of the sum of its squared values. Dividing by the magnitudes cancels out the vectors' lengths, so only their direction is left.
+
+Let's try it on our earlier example. Cat `[8, 3]` and kitten `[8, 1]` have a dot product of (8 × 8) + (3 × 1) = 67, so their similarity is 67 / (8.54 × 8.06) ≈ 0.97. Cat and elephant `[2, 9]` give 43 / (8.54 × 9.22) ≈ 0.55, so a cat is much closer to a kitten than to an elephant.
+
+_A quick side note:_ Ollama's `/api/embed` returns vectors already scaled to length 1 (normalized). When both vectors have length 1, the denominator in our formula becomes 1 as well, so we could simplify it to just the dot product of the two vectors:
+
+$$
+	\text{Cosine Similarity(A,B)}=A\cdot B
+$$
+
+In our implementation, however, we'll use the full formula so that it works for any vectors.
+
+Okay, but why don't we just measure the straight-line (Euclidean) distance between two vectors? Cosine compares _direction_ and ignores _magnitude_. In many embedding models, vector length can vary for reasons unrelated to meaning, such as text length or token frequency. Two texts about the same topic should count as similar even if their vectors have different lengths.
+
+Also, the score is the cosine of the angle between the two vectors, so unlike Euclidean distance, it has a fixed range (-1 to 1):
+
+- 1: vectors pointing in the exact same direction (0°, very similar)
+- 0: vectors at right angles (90°, no directional similarity)
+- -1: vectors pointing in opposite directions (180°)
+
+For our app, we'll use cosine similarity.
+
+## Building a Search View
+
+Let's create a new view called `SearchView.swift`:
+
+```swift
+import SwiftUI
+import SwiftData
+
+struct SearchView: View {
+    @Query private var chunks: [Chunk]
+
+    var body: some View {
+        Text("Search View")
+    }
+}
+
+#Preview {
+    SearchView()
+}
+```
+
+`@Query` fetches matching records. In this case, we fetch all `Chunk` records and expose them through the `chunks` property.
+
+We could also add a filter to a `@Query` using a `#Predicate`, which tells `SwiftData` which `Chunk` records to include. For example, let's say you only want chunks whose text contains the word `"dogs"`:
+
+```swift
+@Query(
+	filter: #Predicate<Chunk> { chunk in
+		chunk.text.contains("dogs")
+	}
+) private var chunks: [Chunk]
+```
+
+Now `chunks` contains only records matching that predicate, rather than every stored chunk. But we want all records, so we'll omit the predicate.
+
+Similar to our embedding view, we'll have a text field where the user can type the search query and a "Search" button. Beneath it, we'll add a list for displaying the search results.
+
+![Sketch of the search view with a query field, Search button and results list](./images/search-view-sketch.png)
+
+Each result shows the text along with its cosine similarity score. We need state to keep track of the search query and its results. We'll also create a `struct` to represent each result, which I've called `Candidate` (that's just a name I picked):
+
+```swift
+struct Candidate: Identifiable {
+    let id = UUID()
+    let text: String
+    let similarity: Float
+}
+```
+
+We'll display the results in a `List`, which needs a way to tell rows apart. `Identifiable` provides that through the `id` property.
+
+Beneath the `@Query`, we'll add these two state variables:
+
+```swift
+@State private var query: String = ""
+@State private var candidates: [Candidate] = []
+```
+
+Here is `SearchView.swift` with a basic UI:
+
+```swift
+import SwiftData
+import SwiftUI
+
+struct Candidate: Identifiable {
+    let id = UUID()
+    let text: String
+    let similarity: Float
+}
+
+struct SearchView: View {
+    @Query private var chunks: [Chunk]
+
+    @State private var query: String = ""
+    @State private var candidates: [Candidate] = []
+
+    var body: some View {
+        VStack {
+            HStack(spacing: 16) {
+                TextField("Enter a query", text: $query)
+                    .onSubmit {
+                        Task {
+                            await search()
+                        }
+                    }
+                Button("Search") {
+                    Task {
+                        await search()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            List(candidates) { candidate in
+                HStack {
+                    Text(candidate.text)
+                    Spacer()
+                    Text(candidate.similarity.formatted(.number.precision(.fractionLength(3))))
+                }
+            }
+        }
+        .padding(16)
+    }
+
+    private func search() async {
+        print("searching")
+    }
+}
+
+#Preview {
+    SearchView()
+}
+```
+
+In our `ContentView.swift`, let's replace the placeholder navigation link's destination with our new view:
+
+```swift
+NavigationLink("Search", destination: SearchView())
+```
+
+Right now, all you see is the text field and the button because we haven't implemented the search functionality yet, so the `candidates` array is empty.
+
+We get a query text, which we first need to turn into an embedding so we can compare it with our stored embeddings.
+
+```swift
+private func search() async {
+	do {
+		let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+		if trimmedQuery.isEmpty {
+			return
+		}
+
+		let queryEmbedding = try await OllamaClient().getEmbedding(for: trimmedQuery)
+
+		// ...
+	} catch {
+		print(error.localizedDescription)
+	}
+}
+```
+
+Some embedding models, including Qwen3-Embedding, are trained so that queries work best when prefixed with a short task description. The format is typically:
+
+```
+Instruct: Given a search query, retrieve relevant passages that answer the query
+Query: how do I bake bread
+```
+
+As mentioned in the [Hugging Face post](https://huggingface.co/Qwen/Qwen3-Embedding-8B):
+
+> Our evaluation indicates that, for most downstream tasks, using instructions (instruct) typically yields an improvement of 1% to 5% compared to not using them.
+
+The model learns that "this is a search query, find matching documents", which can noticeably improve retrieval quality compared to embedding the query as-is. You can try it yourself by making a small change in our `search()` function:
+
+```swift
+let prompt = "Instruct: Retrieve passages relevant to the query\nQuery: \(trimmedQuery)"
+let queryEmbedding = try await OllamaClient().getEmbedding(for: prompt)
+```
+
+In production apps, you would typically use a vector database for storing embeddings. These databases use indexing methods specifically designed to make similarity search more efficient. A popular open-source vector database is [ChromaDB](https://www.trychroma.com). Other popular options include [Weaviate](https://weaviate.io) and [Pinecone](https://www.pinecone.io). For local-first apps, you could also use SQLite with an extension such as [`sqlite-vec`](https://github.com/asg017/sqlite-vec), although at the time of writing, its stable releases still use brute-force search (indexes are only available in alpha releases). For simplicity, we'll write a brute-force approach ourselves and calculate the cosine similarity between the query and each stored embedding.
+
+However, we do have an ace up our sleeve: [Accelerate](https://developer.apple.com/documentation/accelerate). Accelerate is a framework that gives developers high-performance, energy-efficient implementations of math, signal processing, and data-crunching routines on Apple platforms.
+
+To keep our code clean, we'll create a new `Similarity.swift` file:
+
+```swift
+import Accelerate
+
+enum Similarity {
+    static func cosine(_ v1: [Float], _ v2: [Float]) -> Float?{
+        guard v1.count == v2.count, !v1.isEmpty else { return nil }
+        let magnitude1 = vDSP.sumOfSquares(v1).squareRoot()
+        let magnitude2 = vDSP.sumOfSquares(v2).squareRoot()
+        let denominator = magnitude1 * magnitude2
+        guard denominator > 0 else { return nil }
+
+        return vDSP.dot(v1, v2) / denominator
+    }
+}
+```
+
+We are using `enum Similarity` as a namespace - a way to group related functionality under a meaningful name, without needing to create an instance of anything. It is a common Swift technique for grouping static functions. By making the `cosine()` function `static`, we can call it directly on the type:
+
+```swift
+let score = Similarity.cosine(embedding1, embedding2)
+```
+
+Inside the `cosine()` function, we first check the vectors: `guard v1.count == v2.count, !v1.isEmpty` ensures both vectors have the same length and aren't empty. Then `vDSP.sumOfSquares(v1).squareRoot()` calculates the length (magnitude) of each vector. Then we multiply the two magnitudes together to get the denominator, and finally `vDSP.dot(v1, v2) / denominator` divides the dot product by that denominator to get the cosine similarity.
+
+We are taking advantage of `vDSP`, which is part of the Accelerate framework. You can think of `vDSP` as Apple's toolbox for fast vector and signal-processing math. In our case, we're using:
+
+- `vDSP.sumOfSquares(...)`: calculates the sum of each vector's values squared
+- `vDSP.dot(v1, v2)`: calculates the dot product of the two vectors
+
+Note that `.squareRoot()` is a standard Swift `Float` operation, not Accelerate.
+
+With this, we can go back to `SearchView.swift` and finish up our `search()` function:
+
+```swift
+private func search() async {
+	do {
+		let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+		if trimmedQuery.isEmpty {
+			return
+		}
+
+		let queryEmbedding = try await OllamaClient().getEmbedding(for: trimmedQuery)
+
+		let newCandidates: [Candidate] = chunks.compactMap { chunk in
+			guard let cosineSimilarity = Similarity.cosine(queryEmbedding, chunk.embedding) else {
+				return nil
+			}
+
+			return Candidate(text: chunk.text, similarity: cosineSimilarity)
+		}
+
+		candidates = newCandidates.sorted { $0.similarity > $1.similarity }
+	} catch {
+		print(error.localizedDescription)
+	}
+}
+```
+
+`compactMap` runs a closure (an anonymous function) on each chunk to turn it into a `Candidate`, and drops any chunk where the closure returns `nil`. That's what happens when `Similarity.cosine` can't compare two vectors, which is why its return type is the optional `Float?`. `sorted` then puts the highest scores first, where `$0` and `$1` are shorthand for the two items being compared.
+
+If we run the app and search for `"dog"`, we should get something like this:
+
+![Search results for the query "dog" sorted by cosine similarity](./images/search-results-dog-query.png)
+
+For this example, I embedded the following sentences:
+
+```
+The puppy chased the ball across the garden.
+
+Stock prices rose sharply after the announcement.
+
+Bake the bread until the crust turns golden.
+
+My cat sleeps on the windowsill all afternoon.
+```
+
+Now, when I query for `"cooking"`, I get:
+
+![Search results for the query "cooking" with the bread sentence scoring highest](./images/search-results-cooking-query.png)
+
+We can see that the baking sentence got the highest similarity score, while the other records scored relatively low because they're unrelated.
+
+Notice that the unrelated sentences score around 0.3, not 0. Scores from real text rarely reach the theoretical extremes, so focus on the ranking and the gap between results (0.598 vs 0.323) rather than the absolute number.
+
+Go ahead and try embedding different pieces of text and running different searches.
+
+## Conclusion
+
+You’ve just built an app that searches by _meaning_. When I searched for “cooking”, it surfaced “Bake the bread until the crust turns golden”, a sentence that never mentions the word "cooking". That’s the power of embeddings, and all of it runs on your own machine, with no API keys and no data leaving your laptop.
+
+The app is still a prototype. It has minimal error handling and no loading states, and comparing the query against every stored chunk works fine for a few hundred entries but won’t scale to a large knowledge base. Those gaps are also where it gets interesting.
+
+Here’s where you could take it next:
+
+- **Chunk longer documents** so you can search your notes, articles, or PDFs rather than single sentences
+- **Batch your requests** to embed many chunks at once
+- **Move the vectors into a dedicated store**, such as `sqlite-vec` for local search, or a vector database with an index once your data outgrows brute force
+- **Add a local LLM** that answers questions using the best-matching chunks, which turns this search app into a full RAG system
+
+Try embedding your own sentences and see what surprises you.
